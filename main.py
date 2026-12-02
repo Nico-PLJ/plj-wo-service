@@ -1817,7 +1817,30 @@ def qb_abertas(authorization: str = Header(default="")):
                              "saldo": round(saldo, 2),
                              "data": i.get("TxnDate"), "vence": v,
                              "memo": i.get("PrivateNote", "")})
-    lista = [d for d in por.values() if d["saldo"] > 0.004]
+    # Parcelas do plano (Notes do projeto) que ainda não viraram invoice.
+    # O app só usa as que têm "Collect on" marcado no card.
+    try:
+        notas = qb_notes_projetos()
+    except HTTPException as e:
+        log.warning("Notes dos projetos: %s", e.detail)
+        notas = {}
+    por_id = {d["id"]: d for d in por.values() if d["id"]}
+    for cid, n in notas.items():
+        d = por_id.get(cid)
+        try:
+            plano = _casa_plano(_parse_plano(n["notes"]), d["faturas"] if d else [])
+        except Exception:
+            plano = None
+        if not plano or not plano["pendentes"]:
+            continue
+        if not d:
+            d = por.setdefault(n["nome"] or ("Projeto " + cid),
+                               {"projeto": n["nome"] or ("Projeto " + cid), "id": cid,
+                                "saldo": 0.0, "faturado": 0.0, "qtd": 0,
+                                "vence": None, "faturas": []})
+        d["plano"] = {"estimate": plano["estimate"], "total": plano["total"],
+                      "pendentes": plano["pendentes"]}
+    lista = [d for d in por.values() if d["saldo"] > 0.004 or d.get("plano")]
     lista.sort(key=lambda x: -x["saldo"])
     for d in lista:
         d["saldo"] = round(d["saldo"], 2)
@@ -1892,11 +1915,230 @@ def jn_pipeline(authorization: str = Header(default=""), forcar: int = 0):
     return dados
 
 
+_JN_EXTRAS = {}
+
+
+@app.get("/jn/extras")
+def jn_extras(ini: str = "", fim: str = "",
+              authorization: str = Header(default=""), forcar: int = 0):
+    """Jobs do JobNimbus com "Extra" no nome, criados entre ini e fim (YYYY-MM-DD).
+
+    Só lista: o cruzamento com o schedule (PM do card) é feito no app,
+    que já tem os cards e a mesma regra de endereço do QuickBooks.
+    """
+    quem_e(authorization)          # basta estar cadastrado no schedule
+    import datetime as _dt
+    hoje = _dt.date.today()
+    try:
+        d_ini = _dt.date.fromisoformat(ini) if ini else hoje - _dt.timedelta(days=92)
+        d_fim = _dt.date.fromisoformat(fim) if fim else hoje
+    except ValueError:
+        raise HTTPException(400, "Datas no formato YYYY-MM-DD.")
+    chave = f"{d_ini}|{d_fim}"
+    c = _JN_EXTRAS.get(chave)
+    if not forcar and c and time.time() - c["t"] < 300:
+        return c["dados"]
+    t_ini = time.mktime(d_ini.timetuple())
+    t_fim = time.mktime((d_fim + _dt.timedelta(days=1)).timetuple())
+    campos = ("jnid,name,display_name,number,status_name,record_type_name,"
+              "sales_rep_name,date_created,address_line1,city,state_text,zip,"
+              "approved_estimate_total,last_estimate,is_active,is_archived")
+    todos, inicio = [], 0
+    for _ in range(40):
+        r = requests.get(f"{JN_BASE}/jobs", headers=jn_headers(),
+                         params={"size": 1000, "from": inicio, "fields": campos},
+                         timeout=60)
+        if not r.ok:
+            raise HTTPException(502, f"JobNimbus falhou ({r.status_code}).")
+        corpo = r.json() or {}
+        lote = corpo.get("results") or []
+        todos.extend(lote)
+        inicio += len(lote)
+        if not lote or inicio >= int(corpo.get("count") or 0):
+            break
+    eh_extra = _re.compile(r"\bextras?\b", _re.I)
+    lista = []
+    for j in todos:
+        nome = str(j.get("name") or "")
+        disp = str(j.get("display_name") or "")
+        if not (eh_extra.search(nome) or eh_extra.search(disp)):
+            continue
+        criado = float(j.get("date_created") or 0)
+        if not (t_ini <= criado < t_fim):
+            continue
+        lista.append({
+            "jnid": j.get("jnid") or "",
+            "numero": j.get("number") or "",
+            "nome": nome or disp,
+            "contato": disp,
+            "tipo": j.get("record_type_name") or "",
+            "status": j.get("status_name") or "",
+            "vendedor": j.get("sales_rep_name") or "",
+            "criado": time.strftime("%Y-%m-%d", time.localtime(criado)) if criado else "",
+            "endereco": ", ".join(x for x in [str(j.get("address_line1") or "").strip(),
+                                             str(j.get("city") or "").strip(),
+                                             str(j.get("state_text") or "").strip()] if x),
+            "valor": round(float(j.get("approved_estimate_total") or 0), 2),
+            "estimate": round(float(j.get("last_estimate") or 0), 2),
+            "arquivado": bool(j.get("is_archived")),
+        })
+    lista.sort(key=lambda x: x["criado"])
+    dados = {"ok": True, "ini": str(d_ini), "fim": str(d_fim),
+             "total_jn": len(todos), "extras": lista}
+    _JN_EXTRAS[chave] = {"t": time.time(), "dados": dados}
+    return dados
+
+
 class ProjReq(BaseModel):
     num: str = ""
     rua: str = ""
     cidade: str = ""
     qbid: str = ""
+
+
+# ---------------------------------------------------------------- plano de pagamento
+# Desde dez/2026 as invoices de middle/final NÃO são criadas na venda: o plano
+# fica na Notes do projeto no QuickBooks, por exemplo
+#     30% Down Payment - $14,850.00
+#     30% 1st Middle Payment - $14,850.00
+#     10% Final Payment - $4,950.00
+#     Total - $49,500.00
+# e cada invoice é criada quando chega a hora. Aqui o texto vira parcelas, e
+# cada parcela é ligada à invoice que já existe (pelo nome ou pelo valor).
+import re as _re_pl
+
+_PL_NUM = r"([\d,]+(?:\.\d{1,2})?)"
+
+
+def _num_pl(t):
+    try:
+        return float(str(t).replace(",", ""))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _chave_parcela(nome):
+    k = _re_pl.sub(r"\bpayments?\b", "", nome or "", flags=_re_pl.I)
+    k = _re_pl.sub(r"[^A-Za-z0-9]+", "-", k).strip("-").upper()
+    return k or "PARCELA"
+
+
+def _parse_plano(txt):
+    t = str(txt or "")
+    if "%" not in t:
+        return None
+    t2 = _re_pl.sub(r"\s+and\s+", ", ", t, flags=_re_pl.I)
+    est = _re_pl.search(r"#\s*(\d{3,})", t)
+    tot = _re_pl.search(r"total\s*[-–:]?\s*\$?\s*" + _PL_NUM, t, _re_pl.I)
+    total = _num_pl(tot.group(1)) if tot else 0.0
+    por = {}
+    padrao = (r"(\d+(?:\.\d+)?)\s*%\s*(?:of\s+)?([^,\n\r$%]+?)\s*"
+              r"(?:[-–:]\s*\$\s*" + _PL_NUM + r")?\s*(?=,|\n|\r|$)")
+    for m in _re_pl.finditer(padrao, t2):
+        pct = _num_pl(m.group(1))
+        nome = m.group(2).strip(" -–:\t")
+        if not nome or pct <= 0 or pct > 100 or nome.lower().startswith("total"):
+            continue
+        k = _chave_parcela(nome)
+        valor = _num_pl(m.group(3)) if m.group(3) else 0.0
+        velho = por.get(k)
+        if velho and (velho["valor"] or not valor):
+            continue                      # o resumo da 1ª linha repete sem valor
+        por[k] = {"chave": k, "num": "PLAN-" + k, "nome": nome,
+                  "pct": pct, "valor": valor, "ordem": velho["ordem"] if velho else len(por)}
+    if not por:
+        return None
+    parcelas = sorted(por.values(), key=lambda x: x["ordem"])
+    if not total:
+        soma = sum(p["valor"] for p in parcelas)
+        spct = sum(p["pct"] for p in parcelas)
+        if soma and all(p["valor"] for p in parcelas) and abs(spct - 100) < 0.5:
+            total = soma
+    for p in parcelas:
+        if not p["valor"] and total:
+            p["valor"] = round(total * p["pct"] / 100.0, 2)
+        p.pop("ordem", None)
+    return {"estimate": est.group(1) if est else "", "total": round(total, 2),
+            "parcelas": parcelas}
+
+
+def _casa_plano(plano, faturas):
+    """Marca as parcelas que já têm invoice. 1º pelo nome, 2º pelo valor."""
+    if not plano:
+        return None
+    usadas = set()
+    fats = [f for f in (faturas or [])
+            if not (abs(float(f.get("valor") or 0)) < 0.005
+                    and "void" in str(f.get("memo") or "").lower())]
+    parc = [dict(p, faturada=False, fatura="") for p in plano["parcelas"]]
+
+    def rot(f):
+        return " ".join(_re_pl.sub(r"[^a-z0-9]+", " ",
+                                   str(f.get("memo") or "").lower()).split())
+    # 1) nome: "1st middle" na nota da invoice (mais específico primeiro)
+    for p in sorted(parc, key=lambda x: -len(x["chave"])):
+        alvo = p["chave"].lower().replace("-", " ")
+        for i, f in enumerate(fats):
+            if i in usadas:
+                continue
+            if _re_pl.search(r"\b" + _re_pl.escape(alvo) + r"\b", rot(f)):
+                usadas.add(i); p["faturada"] = True; p["fatura"] = str(f.get("num") or "")
+                break
+    # 2) valor (faturas antigas com nome diferente). Down só casa com down.
+    for p in parc:
+        if p["faturada"] or not p["valor"]:
+            continue
+        eh_down = "down" in p["chave"].lower() or "deposit" in p["chave"].lower()
+        for i, f in enumerate(fats):
+            if i in usadas:
+                continue
+            r = rot(f)
+            if (("down" in r or "deposit" in r) != eh_down):
+                continue
+            if abs(float(f.get("valor") or 0) - p["valor"]) <= 1.0:
+                usadas.add(i); p["faturada"] = True; p["fatura"] = str(f.get("num") or "")
+                break
+    pend = [p for p in parc if not p["faturada"]]
+    return dict(plano, parcelas=parc, pendentes=pend,
+                pendente=round(sum(p["valor"] for p in pend), 2))
+
+
+def qb_notes_cliente(cid):
+    try:
+        c = qb_query("select * from Customer where Id = '" + _esc_sql(cid) + "'"
+                     ).get("Customer") or []
+    except HTTPException:
+        return ""
+    return (c[0].get("Notes") or "") if c else ""
+
+
+_NOTES_PROJ = {"t": 0, "dados": None}
+
+
+def qb_notes_projetos(meses=18):
+    """Projetos ativos com plano na Notes. Cache de 10 minutos."""
+    if _NOTES_PROJ["dados"] is not None and time.time() - _NOTES_PROJ["t"] < 600:
+        return _NOTES_PROJ["dados"]
+    from datetime import timedelta
+    corte = (_date.today() - timedelta(days=int(meses * 30.5))).isoformat()
+    out, pos = {}, 1
+    for _ in range(20):
+        lote = qb_query("select * from Customer where Active = true startposition "
+                        + str(pos) + " maxresults 1000").get("Customer") or []
+        for c in lote:
+            notas = c.get("Notes") or ""
+            if "%" not in notas:
+                continue
+            criado = str((c.get("MetaData") or {}).get("CreateTime") or "")[:10]
+            if criado and criado < corte:
+                continue
+            out[str(c.get("Id"))] = {"nome": c.get("FullyQualifiedName") or c.get("DisplayName") or "",
+                                     "notes": notas}
+        if len(lote) < 1000:
+            break
+        pos += 1000
+    _NOTES_PROJ.update({"t": time.time(), "dados": out})
+    return out
 
 
 @app.post("/qb/projeto")
@@ -1938,6 +2180,11 @@ def qb_projeto(req: ProjReq, authorization: str = Header(default="")):
 
     fat = qb_faturas(proj["id"])
     try:
+        plano = _casa_plano(_parse_plano(qb_notes_cliente(proj["id"])), fat["faturas"])
+    except Exception as e:                 # plano nunca derruba o card
+        log.warning("Plano do projeto %s: %s", proj["id"], e)
+        plano = None
+    try:
         pl = qb_custos(proj["id"])
     except HTTPException:
         pl = {"receita": fat["faturado"], "custos": 0.0, "lucro": 0.0}
@@ -1961,7 +2208,7 @@ def qb_projeto(req: ProjReq, authorization: str = Header(default="")):
     margem = round((lucro / base) * 100, 1) if base else None
     return {"ok": True, "projeto": proj["nome"], "id": proj["id"],
             "via": proj.get("via"), "outros": proj.get("outros", []),
-            "confere_estimate": confere,
+            "confere_estimate": confere, "plano": plano,
             "faturado": round(fat["faturado"], 2),
             "recebido": round(fat["recebido"], 2),
             "deve": round(fat["saldo"], 2),
@@ -2294,14 +2541,14 @@ def qb_invoice_criar(req: InvReq, authorization: str = Header(default="")):
             linha["Description"] = l.descricao
         corpo["Line"].append(linha)
 
-    if req.vence:
-        corpo["DueDate"] = req.vence
+    # Invoice criada por demanda vence no dia em que é criada
+    corpo["DueDate"] = req.vence or _date.today().isoformat()
 
     # mantém a convenção que já existe nas faturas de vocês
     memo = (req.memo or "").strip()
     if req.num and "estimate" not in memo.lower():
         marca = "Estimate #" + str(req.num).strip()
-        memo = (marca + (" — " + memo if memo else ""))
+        memo = (marca + (", " + memo if memo else ""))
     if memo:
         corpo["PrivateNote"] = memo
 
