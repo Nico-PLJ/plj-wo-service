@@ -1825,17 +1825,28 @@ def qb_abertas(authorization: str = Header(default="")):
         log.warning("Notes dos projetos: %s", e.detail)
         notas = {}
     por_id = {d["id"]: d for d in por.values() if d["id"]}
-    for cid, n in notas.items():
+    fontes = dict(notas)
+    for cid, c in _PLANO_CARD.items():           # planos lidos ao abrir o card
+        if cid not in fontes and time.time() - c["t"] < 7 * 86400:
+            fontes[cid] = {"nome": "", "plano": c["plano"]}
+    for cid, n in fontes.items():
         d = por_id.get(cid)
         try:
-            plano = _casa_plano(_parse_plano(n["notes"]), d["faturas"] if d else [])
+            base = n.get("plano") or _parse_plano(n.get("notes"))
+            if base:
+                base = {"estimate": base.get("estimate", ""), "total": base.get("total", 0),
+                        "parcelas": [{k: v for k, v in x.items() if k not in ("faturada", "fatura")}
+                                     for x in base.get("parcelas", [])]}
+            plano = _casa_plano(base, d["faturas"] if d else [])
         except Exception:
             plano = None
         if not plano or not plano["pendentes"]:
             continue
         if not d:
-            d = por.setdefault(n["nome"] or ("Projeto " + cid),
-                               {"projeto": n["nome"] or ("Projeto " + cid), "id": cid,
+            if not n.get("nome"):
+                continue
+            d = por.setdefault(n["nome"],
+                               {"projeto": n["nome"], "id": cid,
                                 "saldo": 0.0, "faturado": 0.0, "qtd": 0,
                                 "vence": None, "faturas": []})
         d["plano"] = {"estimate": plano["estimate"], "total": plano["total"],
@@ -1989,6 +2000,29 @@ def jn_extras(ini: str = "", fim: str = "",
     return dados
 
 
+@app.get("/qb/plano/debug")
+def qb_plano_debug(qbid: str, num: str = "", authorization: str = Header(default="")):
+    """Mostra de onde o plano de pagamento de um projeto está (ou não) vindo."""
+    quem_e(authorization)
+    c = qb_cliente_inteiro(qbid)
+    try:
+        cq = qb_query("select * from Customer where Id = '" + _esc_sql(qbid) + "'"
+                      ).get("Customer") or []
+    except HTTPException as e:
+        cq = [{"erro": str(e.detail)}]
+    ests = qb_estimates_projeto(qbid)
+    fat = qb_faturas(qbid)
+    return {"ok": True,
+            "leitura_direta": {"nome": c.get("FullyQualifiedName"), "Job": c.get("Job"),
+                               "IsProject": c.get("IsProject"), "Notes": c.get("Notes"),
+                               "ParentRef": c.get("ParentRef")},
+            "consulta_select": [{"Notes": x.get("Notes"), "erro": x.get("erro")} for x in cq],
+            "estimates": [{"num": e.get("DocNumber"), "total": e.get("TotalAmt"),
+                           "status": e.get("TxnStatus"), "memo": e.get("PrivateNote"),
+                           "msg": (e.get("CustomerMemo") or {}).get("value")} for e in ests],
+            "plano": qb_plano_projeto(qbid, num, fat["faturas"])}
+
+
 class ProjReq(BaseModel):
     num: str = ""
     rua: str = ""
@@ -2103,16 +2137,83 @@ def _casa_plano(plano, faturas):
                 pendente=round(sum(p["valor"] for p in pend), 2))
 
 
-def qb_notes_cliente(cid):
+def qb_cliente_inteiro(cid):
+    """Lê o Customer/projeto pela rota de leitura (traz todos os campos,
+    inclusive Notes e ParentRef — a consulta 'select' nem sempre traz)."""
     try:
-        c = qb_query("select * from Customer where Id = '" + _esc_sql(cid) + "'"
-                     ).get("Customer") or []
+        return (qb_get("customer/" + str(cid)) or {}).get("Customer") or {}
     except HTTPException:
-        return ""
-    return (c[0].get("Notes") or "") if c else ""
+        try:
+            c = qb_query("select * from Customer where Id = '" + _esc_sql(cid) + "'"
+                         ).get("Customer") or []
+            return c[0] if c else {}
+        except HTTPException:
+            return {}
+
+
+def qb_notes_cliente(cid):
+    return qb_cliente_inteiro(cid).get("Notes") or ""
+
+
+def qb_estimates_projeto(cid):
+    try:
+        return qb_query("select * from Estimate where CustomerRef = '" + _esc_sql(cid)
+                        + "' maxresults 50").get("Estimate") or []
+    except HTTPException:
+        return []
+
+
+def qb_plano_projeto(cid, num, faturas):
+    """Plano de pagamento do projeto, procurando em vários lugares:
+    1) Notes do projeto; 2) memo/mensagem da estimate do projeto;
+    3) Notes do cliente principal. O total vem da Notes ou da estimate."""
+    proj = qb_cliente_inteiro(cid)
+    ests = [e for e in qb_estimates_projeto(cid)
+            if str(e.get("TxnStatus") or "").lower() not in ("rejected", "closed")]
+    est = None
+    if num:
+        est = next((e for e in ests if str(e.get("DocNumber") or "") == str(num)), None)
+    if not est and ests:
+        est = max(ests, key=lambda e: float(e.get("TotalAmt") or 0))
+    textos = [("notes do projeto", proj.get("Notes") or "")]
+    if est:
+        textos.append(("estimate", str(est.get("PrivateNote") or "")))
+        textos.append(("estimate", str((est.get("CustomerMemo") or {}).get("value") or "")))
+    pai = (proj.get("ParentRef") or {}).get("value")
+    if pai:
+        textos.append(("notes do cliente", qb_notes_cliente(pai)))
+    plano, fonte = None, ""
+    for f, t in textos:
+        plano = _parse_plano(t)
+        if plano:
+            fonte = f
+            break
+    total_est = round(float(est.get("TotalAmt") or 0), 2) if est else 0.0
+    if not plano:
+        if not total_est:
+            return None
+        plano = {"estimate": str(est.get("DocNumber") or num or ""), "total": total_est,
+                 "parcelas": []}
+        fonte = "estimate (sem plano)"
+    if not plano.get("total") and total_est:
+        plano["total"] = total_est
+        for p in plano["parcelas"]:
+            if not p["valor"]:
+                p["valor"] = round(total_est * p["pct"] / 100.0, 2)
+    if not plano.get("estimate"):
+        plano["estimate"] = str((est or {}).get("DocNumber") or num or "")
+    out = _casa_plano(plano, faturas)
+    faturado = sum(float(f.get("valor") or 0) for f in (faturas or []))
+    out.update({"fonte": fonte, "contrato": plano.get("total") or total_est,
+                "a_faturar": round(max(0.0, (plano.get("total") or total_est) - faturado), 2)})
+    if not out["parcelas"]:
+        out["motivo"] = ("Não achei o plano (linhas com %) na Notes do projeto "
+                         "nem na estimate.")
+    return out
 
 
 _NOTES_PROJ = {"t": 0, "dados": None}
+_PLANO_CARD = {}      # id do projeto -> plano lido quando o card foi aberto
 
 
 def qb_notes_projetos(meses=18):
@@ -2180,7 +2281,9 @@ def qb_projeto(req: ProjReq, authorization: str = Header(default="")):
 
     fat = qb_faturas(proj["id"])
     try:
-        plano = _casa_plano(_parse_plano(qb_notes_cliente(proj["id"])), fat["faturas"])
+        plano = qb_plano_projeto(proj["id"], req.num, fat["faturas"])
+        if plano and plano.get("parcelas"):
+            _PLANO_CARD[str(proj["id"])] = {"t": time.time(), "plano": plano}
     except Exception as e:                 # plano nunca derruba o card
         log.warning("Plano do projeto %s: %s", proj["id"], e)
         plano = None
@@ -2194,7 +2297,11 @@ def qb_projeto(req: ProjReq, authorization: str = Header(default="")):
         marca = "estimate " + str(req.num).strip().lower()
         bate = [f for f in fat["faturas"]
                 if marca in (f.get("memo") or "").lower()]
-        confere = bool(bate)
+        if bate or (plano and plano.get("estimate") == str(req.num).strip()):
+            confere = True
+        elif fat["faturas"]:
+            confere = False
+        # sem nenhuma invoice ainda (faturamento por demanda): não dá para conferir
 
     try:
         mo = qb_horas_projeto(proj["id"])
