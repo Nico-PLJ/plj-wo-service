@@ -1259,7 +1259,7 @@ def qb_custos(cid):
 
 # ---------------------------------------------------------- rotas
 @app.get("/qb/connect")
-def qb_connect():
+def qb_connect(projetos: int = 0):
     if not QB_ID or not SERVICE_URL:
         raise HTTPException(500, "Faltam QB_CLIENT_ID / SERVICE_URL no Render.")
     estado = _secrets.token_urlsafe(24)
@@ -1269,7 +1269,9 @@ def qb_connect():
         _qb_estado.pop(k, None)
     auth_url, _ = qb_endpoints()
     url = (auth_url + "?client_id=" + QB_ID +
-           "&response_type=code&scope=com.intuit.quickbooks.accounting" +
+           "&response_type=code&scope=" + requests.utils.quote(
+               "com.intuit.quickbooks.accounting" +
+               (" " + QB_SCOPE_PROJ if projetos else ""), safe="") +
            "&redirect_uri=" + requests.utils.quote(QB_REDIRECT, safe="") +
            "&state=" + estado)
     return RedirectResponse(url)
@@ -1826,6 +1828,15 @@ def qb_abertas(authorization: str = Header(default="")):
         notas = {}
     por_id = {d["id"]: d for d in por.values() if d["id"]}
     fontes = dict(notas)
+    try:
+        gql = qb_notas_projetos_gql()
+    except Exception:
+        gql = {}
+    if gql:
+        for d in por.values():
+            t = gql.get(_nome_chave(d["projeto"]))
+            if t and d["id"] and d["id"] not in fontes:
+                fontes[d["id"]] = {"nome": d["projeto"], "notes": t}
     for cid, c in _PLANO_CARD.items():           # planos lidos ao abrir o card
         if cid not in fontes and time.time() - c["t"] < 7 * 86400:
             fontes[cid] = {"nome": "", "plano": c["plano"]}
@@ -2020,6 +2031,9 @@ def qb_plano_debug(qbid: str, num: str = "", authorization: str = Header(default
             "estimates": [{"num": e.get("DocNumber"), "total": e.get("TotalAmt"),
                            "status": e.get("TxnStatus"), "memo": e.get("PrivateNote"),
                            "msg": (e.get("CustomerMemo") or {}).get("value")} for e in ests],
+            "gql": {"notes": qb_notes_projeto_gql(c.get("FullyQualifiedName") or "", qbid),
+                    "projetos_lidos": len(_GQL_PROJ.get("dados") or {}),
+                    "erro": _GQL_PROJ.get("erro", "")},
             "plano": qb_plano_projeto(qbid, num, fat["faturas"])}
 
 
@@ -2137,6 +2151,90 @@ def _casa_plano(plano, faturas):
                 pendente=round(sum(p["valor"] for p in pend), 2))
 
 
+# ---- Projects (GraphQL) -------------------------------------------------
+# A "Notes" que aparece na tela do projeto novo do QuickBooks NÃO é o campo
+# Notes do Customer da API v3 (volta vazio). Ela fica no projeto, que só a API
+# de Projects (GraphQL) devolve, e essa API pede o escopo
+# project-management.project: reconectar em /qb/connect?projetos=1.
+QB_GQL = os.environ.get("QB_GQL_URL", "https://qb.api.intuit.com/graphql")
+QB_SCOPE_PROJ = "project-management.project"
+_GQL_PROJ = {"t": 0, "dados": None, "erro": ""}
+
+_Q_PROJS = [
+    # o nome do campo de texto muda conforme a versão da API: tenta os dois
+    """query($after: String) { projectManagementProjects(first: 100, after: $after) {
+         edges { node { id name description customer { id } } }
+         pageInfo { hasNextPage endCursor } } }""",
+    """query($after: String) { projectManagementProjects(first: 100, after: $after) {
+         edges { node { id name notes customer { id } } }
+         pageInfo { hasNextPage endCursor } } }""",
+]
+
+
+def qb_gql(query, variables=None):
+    j = {}
+    for tentativa in (1, 2):
+        tok, realm = qb_acesso(forcar=(tentativa == 2))
+        r = requests.post(QB_GQL, json={"query": query, "variables": variables or {}},
+                          headers={"Authorization": "Bearer " + tok,
+                                   "Content-Type": "application/json",
+                                   "Accept": "application/json"}, timeout=60)
+        try:
+            j = r.json()
+        except ValueError:
+            j = {"errors": [{"message": "HTTP %s: %s" % (r.status_code, (r.text or "")[:300])}]}
+        if r.status_code == 401 and tentativa == 1:
+            continue
+        if not r.ok and "errors" not in j:
+            j["errors"] = [{"message": "HTTP %s" % r.status_code}]
+        return j
+    return j
+
+
+def _nome_chave(n):
+    n = str(n or "").split(":")[-1]
+    return " ".join(_re_pl.sub(r"[^a-z0-9]+", " ", n.lower()).split())
+
+
+def qb_notas_projetos_gql():
+    """{nome do projeto normalizado: texto da Notes}. Cache de 15 min."""
+    if _GQL_PROJ["dados"] is not None and time.time() - _GQL_PROJ["t"] < 900:
+        return _GQL_PROJ["dados"]
+    erros = []
+    for q in _Q_PROJS:
+        out, depois, ok = {}, None, True
+        for _ in range(40):
+            j = qb_gql(q, {"after": depois})
+            if j.get("errors"):
+                erros.append("; ".join(str(e.get("message")) for e in j["errors"])[:300])
+                ok = False
+                break
+            con = ((j.get("data") or {}).get("projectManagementProjects") or {})
+            for e in con.get("edges") or []:
+                n = e.get("node") or {}
+                txt = n.get("description") or n.get("notes") or ""
+                if txt:
+                    out[_nome_chave(n.get("name"))] = txt
+                    cid = str((n.get("customer") or {}).get("id") or "")
+                    if cid:
+                        out["id:" + cid] = txt
+            pi = con.get("pageInfo") or {}
+            if not pi.get("hasNextPage"):
+                break
+            depois = pi.get("endCursor")
+        if ok:
+            _GQL_PROJ.update({"t": time.time(), "dados": out, "erro": ""})
+            return out
+    _GQL_PROJ.update({"t": time.time(), "dados": {}, "erro": " | ".join(erros)})
+    log.warning("Projects GraphQL: %s", _GQL_PROJ["erro"])
+    return {}
+
+
+def qb_notes_projeto_gql(nome, cid=""):
+    m = qb_notas_projetos_gql()
+    return m.get(_nome_chave(nome)) or m.get("id:" + str(cid)) or ""
+
+
 def qb_cliente_inteiro(cid):
     """Lê o Customer/projeto pela rota de leitura (traz todos os campos,
     inclusive Notes e ParentRef — a consulta 'select' nem sempre traz)."""
@@ -2175,7 +2273,14 @@ def qb_plano_projeto(cid, num, faturas):
         est = next((e for e in ests if str(e.get("DocNumber") or "") == str(num)), None)
     if not est and ests:
         est = max(ests, key=lambda e: float(e.get("TotalAmt") or 0))
-    textos = [("notes do projeto", proj.get("Notes") or "")]
+    nome = proj.get("FullyQualifiedName") or proj.get("DisplayName") or ""
+    try:
+        nota_gql = qb_notes_projeto_gql(nome, cid)
+    except Exception as e:                 # nunca derruba o card
+        log.warning("Notes GraphQL %s: %s", cid, e)
+        nota_gql = ""
+    textos = [("notes do projeto", nota_gql),
+              ("notes do projeto", proj.get("Notes") or "")]
     if est:
         textos.append(("estimate", str(est.get("PrivateNote") or "")))
         textos.append(("estimate", str((est.get("CustomerMemo") or {}).get("value") or "")))
