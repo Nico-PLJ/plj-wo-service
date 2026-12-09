@@ -2024,6 +2024,30 @@ def jn_extras(ini: str = "", fim: str = "",
     return dados
 
 
+@app.get("/jn/plano/debug")
+def jn_plano_debug(num: str, authorization: str = Header(default="")):
+    """Lê de novo (sem cache) as condições de pagamento de uma estimate."""
+    quem_e(authorization)
+    _JN_PLANO.pop(str(num), None)
+    out = {"ok": True, "num": num}
+    try:
+        est = find_estimate(num)
+        out["estimate_campos"] = sorted(est.keys())
+        out["related"] = est.get("related")
+        out["tem_pdf"] = bool(est.get("attachment_id"))
+    except HTTPException as e:
+        out["erro_estimate"] = e.detail
+    out["texto"] = jn_condicoes_pagamento(num)
+    out["diag"] = _JN_DIAG.get(str(num), "")
+    out["plano"] = _parse_plano(out["texto"])
+    try:
+        out["pdftotext"] = subprocess.run(["pdftotext", "-v"], capture_output=True,
+                                          timeout=10).stderr.decode()[:80]
+    except Exception as e:
+        out["pdftotext"] = "não instalado: " + str(e)[:100]
+    return out
+
+
 @app.get("/qb/plano/debug")
 def qb_plano_debug(qbid: str, num: str = "", authorization: str = Header(default="")):
     """Mostra de onde o plano de pagamento de um projeto está (ou não) vindo."""
@@ -2291,6 +2315,7 @@ def qb_estimates_projeto(cid):
 
 
 _JN_PLANO = {}        # número da estimate -> (quando, texto das condições)
+_JN_DIAG = {}         # número da estimate -> o que aconteceu na última leitura
 
 
 def _tem_plano(txt):
@@ -2302,7 +2327,7 @@ def jn_nota_pagamento_do_job(est, num):
            if r.get("type") in ("job", "contact") and r.get("id")]
     if not ids:
         return ""
-    notas = []
+    notas, diag = [], []
     for jid in ids[:3]:
         lote = []
         for filtro in ({"term": {"primary.id": jid}}, {"term": {"related.id": jid}}):
@@ -2315,12 +2340,14 @@ def jn_nota_pagamento_do_job(est, num):
                     lote = corpo.get("activity") or corpo.get("results") or []
             except Exception:
                 lote = []
+            diag.append("%s %s: %s notas" % (list(filtro["term"])[0], jid, len(lote)))
             if lote:
                 break
         for a in lote:
             txt = str(a.get("note") or "")
             if _tem_plano(txt):
                 notas.append((float(a.get("date_created") or 0), txt))
+    _JN_DIAG[str(num)] = "; ".join(diag) + " | com plano: %d" % len(notas)
     if not notas:
         return ""
     num = str(num or "")
@@ -2346,7 +2373,8 @@ def jn_condicoes_pagamento(num):
     if not num:
         return ""
     c = _JN_PLANO.get(num)
-    if c and time.time() - c[0] < 86400:
+    # achou: guarda 6 h; não achou: tenta de novo em 5 min (a nota pode ser nova)
+    if c and time.time() - c[0] < (21600 if c[1] else 300):
         return c[1]
     txt = ""
     try:
@@ -2392,8 +2420,11 @@ def jn_condicoes_pagamento(num):
                     # tira o valor em $ que vem na mesma linha do PDF
                     linhas.append(_re_pl.sub(r"\$\s*[\d,]+(?:\.\d{1,2})?", "", l2).strip())
             txt = "\n".join(linhas[:12])
+            _JN_DIAG[num] = (_JN_DIAG.get(num, "") + " | pdf: %d caracteres, %d linhas com %% e payment"
+                             % (len(bruto), len(linhas)))
     except Exception as e:                       # nunca derruba o card
         log.warning("Condições da estimate %s no JobNimbus: %s", num, e)
+        _JN_DIAG[num] = "erro: " + str(e)[:300]
         txt = ""
     _JN_PLANO[num] = (time.time(), txt)
     return txt
