@@ -2052,6 +2052,7 @@ def qb_plano_debug(qbid: str, num: str = "", authorization: str = Header(default
 
 class ProjReq(BaseModel):
     plano: str = ""           # plano de pagamento colado no card (manda em tudo)
+    com_plano: bool = False   # só o card aberto pede o plano (a varredura de margens não)
     num: str = ""
     rua: str = ""
     cidade: str = ""
@@ -2212,6 +2213,9 @@ def _nome_chave(n):
 
 def qb_notas_projetos_gql():
     """{nome do projeto normalizado: texto da Notes}. Cache de 15 min."""
+    # Só com o nível pago da Intuit (Projects API). Ligado por variável no Render.
+    if os.environ.get("QB_PROJECTS_API") != "1":
+        return {}
     if _GQL_PROJ["dados"] is not None and time.time() - _GQL_PROJ["t"] < 900:
         return _GQL_PROJ["dados"]
     erros = []
@@ -2455,7 +2459,11 @@ def qb_projeto(req: ProjReq, authorization: str = Header(default="")):
 
     fat = qb_faturas(proj["id"])
     try:
-        plano = qb_plano_projeto(proj["id"], req.num, fat["faturas"], req.plano)
+        # O plano custa mais 2 consultas ao QuickBooks por projeto. A varredura
+        # de margens chama esta rota para dezenas de obras de uma vez e, com o
+        # plano junto, estourava o limite do QuickBooks e travava o serviço.
+        plano = (qb_plano_projeto(proj["id"], req.num, fat["faturas"], req.plano)
+                 if req.com_plano else None)
         if plano and plano.get("parcelas"):
             _PLANO_CARD[str(proj["id"])] = {"t": time.time(), "plano": plano}
     except Exception as e:                 # plano nunca derruba o card
