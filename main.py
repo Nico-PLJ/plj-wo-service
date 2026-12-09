@@ -2090,7 +2090,7 @@ def _parse_plano(txt):
     t = str(txt or "")
     if "%" not in t:
         return None
-    t2 = _re_pl.sub(r"\s+and\s+", ", ", t, flags=_re_pl.I)
+    t2 = _re_pl.sub(r"\s+(?:and|&|\+)\s+|;", ", ", t, flags=_re_pl.I)
     est = _re_pl.search(r"#\s*(\d{3,})", t)
     tot = _re_pl.search(r"total\s*[-–:]?\s*\$?\s*" + _PL_NUM, t, _re_pl.I)
     total = _num_pl(tot.group(1)) if tot else 0.0
@@ -2125,10 +2125,21 @@ def _parse_plano(txt):
             "parcelas": parcelas}
 
 
+def _numera(plano):
+    """Chave de cada parcela com o número da estimate: um card pode ter várias
+    estimates, e "PLAN-FINAL" de uma não pode pegar a data da outra."""
+    if plano:
+        est = str(plano.get("estimate") or "").strip()
+        for p in plano.get("parcelas") or []:
+            p["num"] = "PLAN-" + (est + "-" if est else "") + p["chave"]
+    return plano
+
+
 def _casa_plano(plano, faturas):
     """Marca as parcelas que já têm invoice. 1º pelo nome, 2º pelo valor."""
     if not plano:
         return None
+    _numera(plano)
     usadas = set()
     fats = [f for f in (faturas or [])
             if not (abs(float(f.get("valor") or 0)) < 0.005
@@ -2279,6 +2290,115 @@ def qb_estimates_projeto(cid):
         return []
 
 
+_JN_PLANO = {}        # número da estimate -> (quando, texto das condições)
+
+
+def _tem_plano(txt):
+    return bool(txt) and "%" in txt and bool(_re_pl.search(r"payment|deposit", txt, _re_pl.I))
+
+
+def jn_nota_pagamento_do_job(est, num):
+    ids = [str(r.get("id")) for r in (est.get("related") or [])
+           if r.get("type") in ("job", "contact") and r.get("id")]
+    if not ids:
+        return ""
+    notas = []
+    for jid in ids[:3]:
+        lote = []
+        for filtro in ({"term": {"primary.id": jid}}, {"term": {"related.id": jid}}):
+            flt = json.dumps({"must": [{"term": {"record_type_name": "Note"}}, filtro]})
+            try:
+                r = requests.get(f"{JN_BASE}/activities", headers=jn_headers(),
+                                 params={"filter": flt, "size": 200}, timeout=60)
+                if r.ok:
+                    corpo = r.json() or {}
+                    lote = corpo.get("activity") or corpo.get("results") or []
+            except Exception:
+                lote = []
+            if lote:
+                break
+        for a in lote:
+            txt = str(a.get("note") or "")
+            if _tem_plano(txt):
+                notas.append((float(a.get("date_created") or 0), txt))
+    if not notas:
+        return ""
+    num = str(num or "")
+    com_num = [n for n in notas if num and _re_pl.search(r"#?\s*" + _re_pl.escape(num) + r"\b", n[1])]
+    # nota que cita OUTRA estimate não serve para esta
+    sem_num = [n for n in notas if not _re_pl.search(r"#\s*\d{3,}", n[1])]
+    if not (com_num or sem_num):
+        return ""
+    escolha = max(com_num or sem_num, key=lambda n: n[0])
+    # só as linhas do plano, para outras porcentagens da nota não atrapalharem
+    linhas = [l for l in escolha[1].splitlines() if _tem_plano(l) or _re_pl.search(r"^\s*total", l, _re_pl.I)]
+    return "\n".join(linhas) or escolha[1]
+
+
+def jn_condicoes_pagamento(num):
+    """Linhas de condição de pagamento do PDF da estimate no JobNimbus.
+
+    O SumoQuote escreve, por exemplo, "50% DOWN PAYMENT & 50% FINAL PAYMENT"
+    ou "30% Down Payment, 30% 1st Middle Payment, ... and 10% Final Payment".
+    Só entram linhas com % e a palavra payment/deposit. Guarda por 24 h.
+    """
+    num = str(num or "").strip()
+    if not num:
+        return ""
+    c = _JN_PLANO.get(num)
+    if c and time.time() - c[0] < 86400:
+        return c[1]
+    txt = ""
+    try:
+        est = find_estimate(num)
+        # 1º: a nota interna da estimate no JobNimbus (Internal Notes), onde o
+        # financeiro escreve o plano. O nome do campo varia na API, então
+        # procura em todo texto da estimate que tenha % e payment.
+        notas = []
+
+        def varre(v, chave=""):
+            if isinstance(v, dict):
+                for k2, v2 in v.items():
+                    if k2 not in ("items", "sections", "related", "attachments"):
+                        varre(v2, k2)
+            elif isinstance(v, str) and "%" in v and _re_pl.search(r"payment|deposit", v, _re_pl.I):
+                notas.append(v)
+        varre(est)
+        if notas:
+            _JN_PLANO[num] = (time.time(), "\n".join(notas))
+            return _JN_PLANO[num][1]
+        # 2º: as notas comuns do job no JobNimbus (Add note). Vale a mais
+        # recente com % e payment; se o job tiver mais de uma estimate, a nota
+        # que cita o número desta estimate ganha.
+        nota = jn_nota_pagamento_do_job(est, num)
+        if nota:
+            _JN_PLANO[num] = (time.time(), nota)
+            return nota
+        att = est.get("attachment_id")
+        if att:
+            import tempfile
+            pdf = download_pdf(att)
+            with tempfile.TemporaryDirectory() as tmp:
+                pth = os.path.join(tmp, "e.pdf")
+                with open(pth, "wb") as fh:
+                    fh.write(pdf)
+                r = subprocess.run(["pdftotext", "-layout", pth, "-"],
+                                   capture_output=True, timeout=60)
+                bruto = r.stdout.decode("utf-8", "ignore")
+            linhas = []
+            for ln in bruto.splitlines():
+                l2 = " ".join(ln.split())
+                if "%" in l2 and _re_pl.search(r"payment|deposit", l2, _re_pl.I):
+                    # tira o valor em $ que vem na mesma linha do PDF
+                    linhas.append(_re_pl.sub(r"\$\s*[\d,]+(?:\.\d{1,2})?", "", l2).strip())
+            txt = "\n".join(linhas[:12])
+    except Exception as e:                       # nunca derruba o card
+        log.warning("Condições da estimate %s no JobNimbus: %s", num, e)
+        txt = ""
+    _JN_PLANO[num] = (time.time(), txt)
+    return txt
+
+
 PLANO_PADRAO = [(30, "Down Payment"), (30, "1st Middle Payment"),
                 (30, "2nd Middle Payment"), (10, "Final Payment")]
 
@@ -2339,6 +2459,23 @@ def qb_plano_projeto(cid, num, faturas, texto_card=""):
             fonte = f
             break
     total_est = round(float(est.get("TotalAmt") or 0), 2) if est else 0.0
+    if not plano and (num or (est or {}).get("DocNumber")):
+        # Condições escritas na estimate do JobNimbus (50/50, 40/40/20...)
+        plano = _parse_plano(jn_condicoes_pagamento((est or {}).get("DocNumber") or num))
+        if plano:
+            ok = [x for x in plano["parcelas"]
+                  if _re_pl.search(r"down|deposit|middle|final|full|progress|start|complet|install|\d(?:st|nd|rd|th)",
+                                   x["nome"], _re_pl.I)
+                  and not _re_pl.search(r"fee|credit|card|interest|late|discount", x["nome"], _re_pl.I)]
+            # só vale se as parcelas fecham 100%
+            if ok and abs(sum(x["pct"] for x in ok) - 100) <= 1:
+                plano = {"estimate": plano.get("estimate") or str(num or ""), "total": 0,
+                         "parcelas": [dict(x, nome=" ".join(
+                             w.capitalize() if w.isalpha() else w.lower()
+                             for w in x["nome"].split())) for x in ok]}
+                fonte = "jobnimbus"
+            else:
+                plano = None
     if not plano:
         if not total_est:
             return None
