@@ -2119,10 +2119,11 @@ def _parse_plano(txt):
     tot = _re_pl.search(r"total\s*[-–:]?\s*\$?\s*" + _PL_NUM, t, _re_pl.I)
     total = _num_pl(tot.group(1)) if tot else 0.0
     por = {}
-    padrao = (r"(\d+(?:\.\d+)?)\s*%\s*(?:of\s+)?([^,\n\r$%]+?)\s*"
+    # % com vírgula ou ponto decimal ("24,04%" ou "24.04%")
+    padrao = (r"(\d+(?:[.,]\d+)?)\s*%\s*(?:of\s+)?([^,\n\r$%]+?)\s*"
               r"(?:[-–:]\s*\$\s*" + _PL_NUM + r")?\s*(?=,|\n|\r|$)")
     for m in _re_pl.finditer(padrao, t2):
-        pct = _num_pl(m.group(1))
+        pct = _num_pl(m.group(1).replace(",", "."))
         nome = m.group(2).strip(" -–:\t")
         if not nome or pct <= 0 or pct > 100 or nome.lower().startswith("total"):
             continue
