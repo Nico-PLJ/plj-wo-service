@@ -1840,6 +1840,17 @@ def qb_abertas(authorization: str = Header(default="")):
     for cid, c in _PLANO_CARD.items():           # planos lidos ao abrir o card
         if cid not in fontes and time.time() - c["t"] < 7 * 86400:
             fontes[cid] = {"nome": "", "plano": c["plano"]}
+    # Sem plano escrito: divisão padrão sobre a estimate aceita do projeto
+    try:
+        ests = qb_estimates_ativas()
+    except HTTPException:
+        ests = {}
+    for cid, (nome, num, tot, st) in ests.items():
+        if cid in fontes:
+            continue
+        if cid not in por_id and st != "accepted":
+            continue
+        fontes[cid] = {"nome": nome, "plano": dict(_plano_padrao(tot, num), contrato=tot)}
     for cid, n in fontes.items():
         d = por_id.get(cid)
         try:
@@ -1848,7 +1859,9 @@ def qb_abertas(authorization: str = Header(default="")):
                 base = {"estimate": base.get("estimate", ""), "total": base.get("total", 0),
                         "parcelas": [{k: v for k, v in x.items() if k not in ("faturada", "fatura")}
                                      for x in base.get("parcelas", [])]}
-            plano = _casa_plano(base, d["faturas"] if d else [])
+            plano = _sem_sobra(dict(_casa_plano(base, d["faturas"] if d else []) or {},
+                                    contrato=(base or {}).get("total") or 0) if base else None,
+                               d["faturas"] if d else [])
         except Exception:
             plano = None
         if not plano or not plano["pendentes"]:
@@ -2038,6 +2051,7 @@ def qb_plano_debug(qbid: str, num: str = "", authorization: str = Header(default
 
 
 class ProjReq(BaseModel):
+    plano: str = ""           # plano de pagamento colado no card (manda em tudo)
     num: str = ""
     rua: str = ""
     cidade: str = ""
@@ -2261,7 +2275,33 @@ def qb_estimates_projeto(cid):
         return []
 
 
-def qb_plano_projeto(cid, num, faturas):
+PLANO_PADRAO = [(30, "Down Payment"), (30, "1st Middle Payment"),
+                (30, "2nd Middle Payment"), (10, "Final Payment")]
+
+
+def _plano_padrao(total, est=""):
+    if not total:
+        return None
+    parc = []
+    for pct, nome in PLANO_PADRAO:
+        k = _chave_parcela(nome)
+        parc.append({"chave": k, "num": "PLAN-" + k, "nome": nome, "pct": pct,
+                     "valor": round(total * pct / 100.0, 2)})
+    return {"estimate": est, "total": round(total, 2), "parcelas": parc}
+
+
+def _sem_sobra(plano, faturas):
+    """Obra já faturada por inteiro (fluxo antigo): nada a criar."""
+    if not plano:
+        return plano
+    fat = sum(float(f.get("valor") or 0) for f in (faturas or []))
+    contrato = plano.get("contrato") or plano.get("total") or 0
+    if contrato and fat >= contrato - 1:
+        plano["pendentes"], plano["pendente"] = [], 0
+    return plano
+
+
+def qb_plano_projeto(cid, num, faturas, texto_card=""):
     """Plano de pagamento do projeto, procurando em vários lugares:
     1) Notes do projeto; 2) memo/mensagem da estimate do projeto;
     3) Notes do cliente principal. O total vem da Notes ou da estimate."""
@@ -2279,7 +2319,8 @@ def qb_plano_projeto(cid, num, faturas):
     except Exception as e:                 # nunca derruba o card
         log.warning("Notes GraphQL %s: %s", cid, e)
         nota_gql = ""
-    textos = [("notes do projeto", nota_gql),
+    textos = [("card", texto_card or ""),
+              ("notes do projeto", nota_gql),
               ("notes do projeto", proj.get("Notes") or "")]
     if est:
         textos.append(("estimate", str(est.get("PrivateNote") or "")))
@@ -2297,9 +2338,10 @@ def qb_plano_projeto(cid, num, faturas):
     if not plano:
         if not total_est:
             return None
-        plano = {"estimate": str(est.get("DocNumber") or num or ""), "total": total_est,
-                 "parcelas": []}
-        fonte = "estimate (sem plano)"
+        # A Notes do projeto novo não sai pela API (só no nível pago da Intuit):
+        # sem plano escrito, vale a divisão padrão da PLJ sobre a estimate.
+        plano = _plano_padrao(total_est, str(est.get("DocNumber") or num or ""))
+        fonte = "padrao"
     if not plano.get("total") and total_est:
         plano["total"] = total_est
         for p in plano["parcelas"]:
@@ -2314,11 +2356,38 @@ def qb_plano_projeto(cid, num, faturas):
     if not out["parcelas"]:
         out["motivo"] = ("Não achei o plano (linhas com %) na Notes do projeto "
                          "nem na estimate.")
-    return out
+    return _sem_sobra(out, faturas)
 
 
 _NOTES_PROJ = {"t": 0, "dados": None}
 _PLANO_CARD = {}      # id do projeto -> plano lido quando o card foi aberto
+_EST_TODAS = {"t": 0, "dados": None}
+
+
+def qb_estimates_ativas(meses=18):
+    """{id do projeto: (nome, número, total, status)} das estimates recentes."""
+    if _EST_TODAS["dados"] is not None and time.time() - _EST_TODAS["t"] < 600:
+        return _EST_TODAS["dados"]
+    from datetime import timedelta
+    corte = (_date.today() - timedelta(days=int(meses * 30.5))).isoformat()
+    out, pos = {}, 1
+    for _ in range(10):
+        lote = qb_query("select * from Estimate where TxnDate >= '" + corte +
+                        "' startposition " + str(pos) + " maxresults 1000").get("Estimate") or []
+        for e in lote:
+            st = str(e.get("TxnStatus") or "").lower()
+            if st in ("rejected", "closed"):
+                continue
+            ref = e.get("CustomerRef") or {}
+            cid = str(ref.get("value") or "")
+            tot = float(e.get("TotalAmt") or 0)
+            if cid and tot and (cid not in out or tot > out[cid][2]):
+                out[cid] = (ref.get("name") or "", str(e.get("DocNumber") or ""), tot, st)
+        if len(lote) < 1000:
+            break
+        pos += 1000
+    _EST_TODAS.update({"t": time.time(), "dados": out})
+    return out
 
 
 def qb_notes_projetos(meses=18):
@@ -2386,7 +2455,7 @@ def qb_projeto(req: ProjReq, authorization: str = Header(default="")):
 
     fat = qb_faturas(proj["id"])
     try:
-        plano = qb_plano_projeto(proj["id"], req.num, fat["faturas"])
+        plano = qb_plano_projeto(proj["id"], req.num, fat["faturas"], req.plano)
         if plano and plano.get("parcelas"):
             _PLANO_CARD[str(proj["id"])] = {"t": time.time(), "plano": plano}
     except Exception as e:                 # plano nunca derruba o card
