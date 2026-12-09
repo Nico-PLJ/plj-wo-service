@@ -2723,8 +2723,8 @@ def qb_post(caminho, corpo=None, params=None, octeto=False):
 
 def _pode_faturar(authorization):
     _, papel, nome = quem_e(authorization)
-    if papel not in ("admin", "pm"):
-        raise HTTPException(403, "Só admin ou project manager pode faturar.")
+    if papel not in ("admin", "pm", "finance"):
+        raise HTTPException(403, "Só admin, project manager ou financeiro pode faturar.")
     return papel, nome
 
 
