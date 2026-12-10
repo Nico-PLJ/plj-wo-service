@@ -1839,20 +1839,54 @@ def qb_abertas(authorization: str = Header(default="")):
                 fontes[d["id"]] = {"nome": d["projeto"], "notes": t}
     for cid, c in _PLANO_CARD.items():           # planos lidos ao abrir o card
         if cid not in fontes and time.time() - c["t"] < 7 * 86400:
-            fontes[cid] = {"nome": "", "plano": c["plano"]}
+            if c["plano"].get("multi"):
+                pl = c["plano"]
+                fontes[cid] = {"nome": "", "pronto": {"estimate": pl.get("estimate"), "total": pl.get("total"),
+                                                     "pendentes": pl.get("pendentes") or [], "multi": True}}
+            else:
+                fontes[cid] = {"nome": "", "plano": c["plano"]}
     # Sem plano escrito: divisão padrão sobre a estimate aceita do projeto
     try:
         ests = qb_estimates_ativas()
     except HTTPException:
         ests = {}
-    for cid, (nome, num, tot, st) in ests.items():
+    for cid, lista in ests.items():
         if cid in fontes:
             continue
-        if cid not in por_id and st != "accepted":
+        if cid not in por_id and not any(x[3] == "accepted" for x in lista):
             continue
-        fontes[cid] = {"nome": nome, "plano": dict(_plano_padrao(tot, num), contrato=tot)}
+        lista = sorted(lista, key=lambda x: (x[4], x[1]))
+        if len(lista) == 1:
+            nome, num, tot, st, _dt = lista[0]
+            fontes[cid] = {"nome": nome, "plano": dict(_plano_padrao(tot, num), contrato=tot)}
+            continue
+        # várias estimates no mesmo projeto (extras): 30/30/30/10 de cada uma
+        d0 = por_id.get(cid)
+        fats = (d0 or {}).get("faturas") or []
+        nums = [x[1] for x in lista]
+        pend, a_fat, contrato = [], 0.0, 0.0
+        for nome, num, tot, st, _dt in lista:
+            fs = [f for f in fats if _est_da_fatura(f) == num or (num == nums[0] and _est_da_fatura(f) not in nums)]
+            pl = _sem_sobra(dict(_casa_plano(_plano_padrao(tot, num), fs), contrato=tot), fs)
+            for x in pl.get("pendentes") or []:
+                x["estimate"] = num
+                x["nome_base"] = x["nome"]
+                x["nome"] = "#" + num + " · " + x["nome"]
+            pend += pl.get("pendentes") or []
+            contrato += tot
+        if pend:
+            fontes[cid] = {"nome": lista[0][0], "pronto": {"estimate": nums[0], "total": contrato,
+                                                         "pendentes": pend, "multi": True}}
     for cid, n in fontes.items():
         d = por_id.get(cid)
+        if n.get("pronto"):
+            if not d:
+                if not n.get("nome"):
+                    continue
+                d = por.setdefault(n["nome"], {"projeto": n["nome"], "id": cid, "saldo": 0.0,
+                                               "faturado": 0.0, "qtd": 0, "vence": None, "faturas": []})
+            d["plano"] = n["pronto"]
+            continue
         try:
             base = n.get("plano") or _parse_plano(n.get("notes"))
             if base:
@@ -2077,6 +2111,7 @@ def qb_plano_debug(qbid: str, num: str = "", authorization: str = Header(default
 class ProjReq(BaseModel):
     plano: str = ""           # plano de pagamento colado no card (manda em tudo)
     com_plano: bool = False   # só o card aberto pede o plano (a varredura de margens não)
+    planos: dict = {}         # plano editado no card, por número de estimate
     num: str = ""
     rua: str = ""
     cidade: str = ""
@@ -2374,8 +2409,9 @@ def jn_condicoes_pagamento(num):
     if not num:
         return ""
     c = _JN_PLANO.get(num)
-    # achou: guarda 6 h; não achou: tenta de novo em 5 min (a nota pode ser nova)
-    if c and time.time() - c[0] < (21600 if c[1] else 300):
+    # guarda só 10 s: nota nova ou alterada no JobNimbus aparece logo no card
+    # (só o card do projeto consulta o plano, então o volume no JobNimbus é baixo)
+    if c and time.time() - c[0] < 10:
         return c[1]
     txt = ""
     try:
@@ -2457,13 +2493,62 @@ def _sem_sobra(plano, faturas):
     return plano
 
 
-def qb_plano_projeto(cid, num, faturas, texto_card=""):
-    """Plano de pagamento do projeto, procurando em vários lugares:
-    1) Notes do projeto; 2) memo/mensagem da estimate do projeto;
-    3) Notes do cliente principal. O total vem da Notes ou da estimate."""
-    proj = qb_cliente_inteiro(cid)
+def _est_da_fatura(f):
+    m = _re_pl.search(r"estimate\s*#?\s*(\d{3,})", str(f.get("memo") or ""), _re_pl.I)
+    return m.group(1) if m else ""
+
+
+def qb_plano_projeto(cid, num, faturas, texto_card="", planos_card=None):
+    """Plano de pagamento do projeto. Projeto com mais de uma estimate (extras
+    lançados no mesmo projeto): um plano por estimate, somados."""
     ests = [e for e in qb_estimates_projeto(cid)
             if str(e.get("TxnStatus") or "").lower() not in ("rejected", "closed")]
+    if len(ests) > 1:
+        return _plano_varias(cid, ests, num, faturas, texto_card, planos_card or {})
+    return _plano_um(cid, num, faturas, texto_card, ests=ests)
+
+
+def _plano_varias(cid, ests, num, faturas, texto_card, planos):
+    ests = sorted(ests, key=lambda e: (str(e.get("TxnDate") or ""), str(e.get("DocNumber") or "")))
+    nums = [str(e.get("DocNumber") or "") for e in ests]
+    primeira = nums[0]
+    partes, resumo = [], []
+    for e in ests:
+        n = str(e.get("DocNumber") or "")
+        # invoice da estimate: pelo número na nota; sem número, é da primeira
+        fs = [f for f in (faturas or [])
+              if _est_da_fatura(f) == n or (n == primeira and _est_da_fatura(f) not in nums)]
+        txt = planos.get(n) or (texto_card if n == str(num or "") else "") or ""
+        p = _plano_um(cid, n, fs, txt, ests=[e], so_estimate=True)
+        if not p:
+            continue
+        for x in p.get("parcelas") or []:
+            x["estimate"] = n
+            x["nome_base"] = x["nome"]
+            x["nome"] = "#" + n + " · " + x["nome"]
+        partes.append(p)
+        resumo.append({"estimate": n, "contrato": p.get("contrato") or 0,
+                       "a_faturar": p.get("a_faturar") or 0, "fonte": p.get("fonte") or ""})
+    if not partes:
+        return None
+    fontes = {x["fonte"] for x in resumo}
+    return {"multi": True, "estimate": str(num or primeira), "estimates": resumo,
+            "total": round(sum(x["contrato"] for x in resumo), 2),
+            "contrato": round(sum(x["contrato"] for x in resumo), 2),
+            "a_faturar": round(sum(x["a_faturar"] for x in resumo), 2),
+            "parcelas": [x for p in partes for x in p.get("parcelas") or []],
+            "pendentes": [x for p in partes for x in p.get("pendentes") or []],
+            "pendente": round(sum(p.get("pendente") or 0 for p in partes), 2),
+            "fonte": fontes.pop() if len(fontes) == 1 else "varias"}
+
+
+def _plano_um(cid, num, faturas, texto_card="", ests=None, so_estimate=False):
+    """Plano de UMA estimate, procurando: plano do card; Notes do projeto;
+    memo da estimate; Notes do cliente; JobNimbus; e por fim 30/30/30/10."""
+    proj = qb_cliente_inteiro(cid)
+    if ests is None:
+        ests = [e for e in qb_estimates_projeto(cid)
+                if str(e.get("TxnStatus") or "").lower() not in ("rejected", "closed")]
     est = None
     if num:
         est = next((e for e in ests if str(e.get("DocNumber") or "") == str(num)), None)
@@ -2475,14 +2560,15 @@ def qb_plano_projeto(cid, num, faturas, texto_card=""):
     except Exception as e:                 # nunca derruba o card
         log.warning("Notes GraphQL %s: %s", cid, e)
         nota_gql = ""
-    textos = [("card", texto_card or ""),
-              ("notes do projeto", nota_gql),
-              ("notes do projeto", proj.get("Notes") or "")]
+    textos = [("card", texto_card or "")]
+    if not so_estimate:            # Notes do projeto/cliente valem para o projeto todo
+        textos += [("notes do projeto", nota_gql),
+                   ("notes do projeto", proj.get("Notes") or "")]
     if est:
         textos.append(("estimate", str(est.get("PrivateNote") or "")))
         textos.append(("estimate", str((est.get("CustomerMemo") or {}).get("value") or "")))
     pai = (proj.get("ParentRef") or {}).get("value")
-    if pai:
+    if pai and not so_estimate:
         textos.append(("notes do cliente", qb_notes_cliente(pai)))
     plano, fonte = None, ""
     for f, t in textos:
@@ -2554,8 +2640,9 @@ def qb_estimates_ativas(meses=18):
             ref = e.get("CustomerRef") or {}
             cid = str(ref.get("value") or "")
             tot = float(e.get("TotalAmt") or 0)
-            if cid and tot and (cid not in out or tot > out[cid][2]):
-                out[cid] = (ref.get("name") or "", str(e.get("DocNumber") or ""), tot, st)
+            if cid and tot:
+                out.setdefault(cid, []).append((ref.get("name") or "", str(e.get("DocNumber") or ""),
+                                                tot, st, str(e.get("TxnDate") or "")))
         if len(lote) < 1000:
             break
         pos += 1000
@@ -2631,7 +2718,7 @@ def qb_projeto(req: ProjReq, authorization: str = Header(default="")):
         # O plano custa mais 2 consultas ao QuickBooks por projeto. A varredura
         # de margens chama esta rota para dezenas de obras de uma vez e, com o
         # plano junto, estourava o limite do QuickBooks e travava o serviço.
-        plano = (qb_plano_projeto(proj["id"], req.num, fat["faturas"], req.plano)
+        plano = (qb_plano_projeto(proj["id"], req.num, fat["faturas"], req.plano, req.planos)
                  if req.com_plano else None)
         if plano and plano.get("parcelas"):
             _PLANO_CARD[str(proj["id"])] = {"t": time.time(), "plano": plano}
