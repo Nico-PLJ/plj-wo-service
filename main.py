@@ -4093,6 +4093,94 @@ def fin_planilhas(authorization: str = Header(default=""), forcar: int = 0):
             "historico": fin_historico()}
 
 
+class PrevReq(BaseModel):
+    dia: str
+    rec: dict
+
+
+@app.post("/fin/previsao")
+def fin_previsao(req: PrevReq, authorization: str = Header(default="")):
+    """Guarda a previsão de recebimentos do dia (a das 8h) na foto do dia.
+
+    A previsão é montada pelo painel (cards do schedule + QuickBooks). Só grava
+    uma vez por dia, a partir das 8h de Cape Cod; as próximas chamadas do mesmo
+    dia não mudam o que ficou gravado."""
+    so_financeiro(authorization)
+    hoje = _hoje_ny().isoformat()
+    if req.dia != hoje:
+        return {"ok": False, "motivo": "só grava o dia de hoje (" + hoje + ")"}
+    agora = _dt.now(_TZ) if _TZ else _dt.utcnow() - _td(hours=4)
+    if agora.hour < 8:
+        return {"ok": False, "motivo": "antes das 8h"}
+    hist = {h["dia"]: h["dados"] for h in fin_historico(1)}
+    antes = hist.get(hoje) or {}
+    if antes.get("previsao_rec"):
+        return {"ok": True, "ja_tinha": True, "previsao_rec": antes["previsao_rec"]}
+    rec = dict(req.rec or {})
+    rec["hora"] = agora.strftime("%H:%M")
+    fin_grava_dia({**antes, "previsao_rec": rec})
+    return {"ok": True, "gravou": True, "previsao_rec": rec}
+
+
+_finpago_cache = {}
+
+
+@app.get("/fin/pago")
+def fin_pago(ini: str = "", fim: str = "", authorization: str = Header(default="")):
+    """O que saiu das contas de banco no QuickBooks, dia a dia, entre ini e fim:
+    despesas e cheques (Purchase, menos cartão de crédito) e pagamentos de
+    contas (BillPayment por cheque/banco)."""
+    so_financeiro(authorization)
+    if not (_re_pl.match(r"^\d{4}-\d{2}-\d{2}$", ini) and _re_pl.match(r"^\d{4}-\d{2}-\d{2}$", fim)):
+        raise HTTPException(400, "ini e fim no formato AAAA-MM-DD")
+    ch = ini + ".." + fim
+    c = _finpago_cache.get(ch)
+    if c and time.time() - c["t"] < 300:
+        return c["dados"]
+    dias, erros = {}, {}
+
+    def poe(dia, t, nome, v, conta=""):
+        if not dia or not v:
+            return
+        d = dias.setdefault(dia, {"total": 0.0, "itens": []})
+        d["total"] = round(d["total"] + v, 2)
+        d["itens"].append({"t": t, "nome": nome or "(sem nome)", "v": round(v, 2), "conta": conta})
+
+    def todos(ent):
+        out, pos = [], 1
+        for _ in range(10):
+            lote = qb_query(f"select * from {ent} where TxnDate >= '{ini}' and TxnDate <= '{fim}' "
+                            f"startposition {pos} maxresults 1000").get(ent) or []
+            out += lote
+            if len(lote) < 1000:
+                break
+            pos += 1000
+        return out
+
+    try:
+        for x in todos("Purchase"):
+            if str(x.get("PaymentType") or "") == "CreditCard" or x.get("Credit") is True:
+                continue
+            poe(x.get("TxnDate"), "despesa", (x.get("EntityRef") or {}).get("name", ""),
+                float(x.get("TotalAmt") or 0), (x.get("AccountRef") or {}).get("name", ""))
+    except HTTPException as e:
+        erros["despesas"] = str(e.detail)
+    try:
+        for x in todos("BillPayment"):
+            if str(x.get("PayType") or "") == "CreditCard":
+                continue
+            conta = ((x.get("CheckPayment") or {}).get("BankAccountRef") or {}).get("name", "")
+            poe(x.get("TxnDate"), "contas", (x.get("VendorRef") or {}).get("name", ""),
+                float(x.get("TotalAmt") or 0), conta)
+    except HTTPException as e:
+        erros["contas"] = str(e.detail)
+    for d in dias.values():
+        d["itens"].sort(key=lambda i: -i["v"])
+    out = {"ok": True, "ini": ini, "fim": fim, "dias": dias, "erros": erros}
+    _finpago_cache[ch] = {"t": time.time(), "dados": out}
+    return out
+
+
 @app.get("/fin/pl")
 def fin_pl(authorization: str = Header(default="")):
     """Para conferir: P&L do mês pelo regime de caixa e de competência."""
