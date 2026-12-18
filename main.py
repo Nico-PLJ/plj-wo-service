@@ -55,6 +55,8 @@ MAX_FOTOS = 24          # teto de fotos mandadas pro Claude
 FOTO_MAX_PX = 1400      # redimensiona antes de mandar pra API
 
 app = FastAPI(title="PLJ Work Order generator")
+from fastapi.middleware.gzip import GZipMiddleware
+app.add_middleware(GZipMiddleware, minimum_size=2000)   # /qb/abertas: ~380 KB vira ~40 KB no celular
 app.add_middleware(CORSMiddleware, allow_origins=["*"],
                    allow_methods=["*"], allow_headers=["*"])
 
@@ -1792,10 +1794,32 @@ def qb_margens_rota(authorization: str = Header(default="")):
         return {"ok": False, "motivo": str(e.detail)}
 
 
+import threading as _thr
+_ABERTAS = {"t": 0.0, "dados": None}
+_ABERTAS_LOCK = _thr.Lock()
+
+
 @app.get("/qb/abertas")
-def qb_abertas(authorization: str = Header(default="")):
-    """Todas as faturas em aberto, somadas por projeto. Uma chamada só."""
+def qb_abertas(authorization: str = Header(default=""), forcar: int = 0):
+    """Todas as faturas em aberto, somadas por projeto.
+
+    Cada leitura leva ~5 s no QuickBooks e várias pessoas (celulares dos PMs,
+    TVs) pedem ao mesmo tempo: os pedidos faziam fila e o celular ficava em
+    "loading". Agora a resposta fica guardada por 60 s e quem chega enquanto
+    ela está sendo montada espera a mesma leitura, em vez de abrir outra."""
     quem_e(authorization)          # basta estar cadastrado no schedule
+    c = _ABERTAS
+    if not forcar and c["dados"] and time.time() - c["t"] < 60:
+        return c["dados"]
+    with _ABERTAS_LOCK:
+        if not forcar and c["dados"] and time.time() - c["t"] < 60:
+            return c["dados"]
+        out = _qb_abertas_calc()
+        _ABERTAS.update({"t": time.time(), "dados": out})
+        return out
+
+
+def _qb_abertas_calc():
     inv = qb_faturas_recentes()
     por = {}
     for i in inv:
@@ -3098,6 +3122,7 @@ def qb_invoice_criar(req: InvReq, authorization: str = Header(default="")):
         corpo["PrivateNote"] = memo
 
     j = qb_post("invoice", corpo)
+    _ABERTAS["t"] = 0          # a lista de abertas tem de mostrar a invoice nova
     inv = j.get("Invoice") or {}
     _limpa_caches_fatura()
     log.info("Fatura %s criada no projeto %s por %s",
