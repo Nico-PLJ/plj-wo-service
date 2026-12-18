@@ -1336,6 +1336,27 @@ CAMPOS_INV = ("Id, DocNumber, CustomerRef, TotalAmt, Balance, TxnDate, "
               "DueDate, PrivateNote")
 
 
+_CF_OK = {"v": True}      # a consulta aceita CustomField na lista de campos?
+
+
+def _campos_inv():
+    return CAMPOS_INV + (", CustomField" if _CF_OK["v"] else "")
+
+
+def qb_tipo_pagamento(inv):
+    """Valor do campo personalizado "Payment Type" da invoice ("" se não tiver).
+
+    Com minorversion 70+ o QuickBooks devolve os campos personalizados em
+    CustomField, cada um com Name e o valor em StringValue. Se o nome vier
+    vazio, a variável QB_CF_PAYMENT_TYPE pode dizer o DefinitionId do campo."""
+    defid = os.environ.get("QB_CF_PAYMENT_TYPE", "").strip()
+    for cf in (inv.get("CustomField") or []):
+        nome = str(cf.get("Name") or "")
+        if _re_pl.search(r"payment\s*type", nome, _re_pl.I) or (defid and str(cf.get("DefinitionId")) == defid):
+            return str(cf.get("StringValue") or cf.get("EnumValue") or cf.get("Value") or "").strip()
+    return ""
+
+
 def qb_faturas_recentes(meses=18):
     """Faturas dos últimos meses + qualquer uma antiga ainda em aberto.
 
@@ -1355,16 +1376,25 @@ def qb_faturas_recentes(meses=18):
 
     pos = 1
     for _ in range(6):
-        q = (f"select {CAMPOS_INV} from Invoice where TxnDate >= '{corte}' "
+        q = (f"select {_campos_inv()} from Invoice where TxnDate >= '{corte}' "
              f"order by TxnDate startposition {pos} maxresults 1000")
-        lote = qb_query(q).get("Invoice") or []
+        try:
+            lote = qb_query(q).get("Invoice") or []
+        except HTTPException:
+            if not _CF_OK["v"]:
+                raise
+            _CF_OK["v"] = False            # QuickBooks recusou CustomField: segue sem
+            log.warning("Invoice: consulta com CustomField recusada; seguindo sem Payment Type")
+            q = (f"select {_campos_inv()} from Invoice where TxnDate >= '{corte}' "
+                 f"order by TxnDate startposition {pos} maxresults 1000")
+            lote = qb_query(q).get("Invoice") or []
         junta(lote)
         if len(lote) < 1000:
             break
         pos += 1000
 
     # em aberto mais antigas que o corte
-    q2 = (f"select {CAMPOS_INV} from Invoice where Balance > '0' "
+    q2 = (f"select {_campos_inv()} from Invoice where Balance > '0' "
           f"and TxnDate < '{corte}' maxresults 1000")
     try:
         junta(qb_query(q2).get("Invoice") or [])
@@ -1799,6 +1829,21 @@ _ABERTAS = {"t": 0.0, "dados": None}
 _ABERTAS_LOCK = _thr.Lock()
 
 
+@app.get("/qb/invoice/campos")
+def qb_invoice_campos(num: str = "", authorization: str = Header(default="")):
+    """Conferência: os campos personalizados de uma invoice e o Payment Type lido."""
+    quem_e(authorization)
+    if not num:
+        raise HTTPException(400, "Falta num.")
+    x = (qb_query("select * from Invoice where DocNumber = '" + _esc_sql(num) + "'").get("Invoice") or [])
+    if not x:
+        raise HTTPException(404, "Invoice não encontrada.")
+    i = x[0]
+    return {"ok": True, "num": num, "memo": i.get("PrivateNote", ""),
+            "custom_field": i.get("CustomField") or [], "payment_type": qb_tipo_pagamento(i),
+            "lista_aceita_customfield": _CF_OK["v"]}
+
+
 @app.get("/qb/abertas")
 def qb_abertas(authorization: str = Header(default=""), forcar: int = 0):
     """Todas as faturas em aberto, somadas por projeto.
@@ -1842,7 +1887,8 @@ def _qb_abertas_calc():
                              "valor": round(float(i.get("TotalAmt") or 0), 2),
                              "saldo": round(saldo, 2),
                              "data": i.get("TxnDate"), "vence": v,
-                             "memo": i.get("PrivateNote", "")})
+                             "memo": i.get("PrivateNote", ""),
+                             "tipo_pg": qb_tipo_pagamento(i)})
     # Parcelas do plano (Notes do projeto) que ainda não viraram invoice.
     # O app só usa as que têm "Collect on" marcado no card.
     try:
