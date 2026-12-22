@@ -2568,10 +2568,22 @@ def _est_da_fatura(f):
     return m.group(1) if m else ""
 
 
+def _est_num_jn(e):
+    """O número da estimate no JobNimbus. Às vezes o QuickBooks numera a
+    estimate com outro número (ex.: estimate QB #7074 = JobNimbus #6961);
+    a nota da estimate ("Estimate 6961, Payment, ...") diz o número certo."""
+    m = _re_pl.search(r"estimate\s*#?\s*(\d{3,})", str(e.get("PrivateNote") or e.get("memo") or ""), _re_pl.I)
+    if m and m.group(1) != str(e.get("DocNumber") or ""):
+        e = dict(e)
+        e["DocNumber_qb"] = e.get("DocNumber")
+        e["DocNumber"] = m.group(1)
+    return e
+
+
 def qb_plano_projeto(cid, num, faturas, texto_card="", planos_card=None):
     """Plano de pagamento do projeto. Projeto com mais de uma estimate (extras
     lançados no mesmo projeto): um plano por estimate, somados."""
-    ests = [e for e in qb_estimates_projeto(cid)
+    ests = [_est_num_jn(e) for e in qb_estimates_projeto(cid)
             if str(e.get("TxnStatus") or "").lower() not in ("rejected", "closed")]
     if len(ests) > 1:
         return _plano_varias(cid, ests, num, faturas, texto_card, planos_card or {})
@@ -2711,7 +2723,7 @@ def qb_estimates_ativas(meses=18):
             cid = str(ref.get("value") or "")
             tot = float(e.get("TotalAmt") or 0)
             if cid and tot:
-                out.setdefault(cid, []).append((ref.get("name") or "", str(e.get("DocNumber") or ""),
+                out.setdefault(cid, []).append((ref.get("name") or "", str(_est_num_jn(e).get("DocNumber") or ""),
                                                 tot, st, str(e.get("TxnDate") or "")))
         if len(lote) < 1000:
             break
